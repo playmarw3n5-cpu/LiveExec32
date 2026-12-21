@@ -1,5 +1,5 @@
 LC32_HOST_TEST_GOALS := check-jit-code-memory-mode check-float-structs check-guest-bootstrap check-memory-hash \
-  check-coremedia-time-values-host check-debug-logging check-objc-trace check-build-info check-standalone \
+  check-coremedia-time-values-host check-debug-logging check-cache-diagnostics-logging check-objc-trace check-build-info check-standalone \
   check-guest-thumb-linker check-guest-linker check-uikit-legacy-rootless-rotation-build \
   check-scalar-callback-signature check-guest-timer-queue check-legacy-nib-loading \
   check-mach-exception-ports check-uikit-background-tasks check-mediaplayer-stop \
@@ -28,13 +28,15 @@ COREMEDIA_TIME_VALUES_HOST_TEST := \
   $(HOST_TEST_OUTPUT_DIR)/coremedia-time-values-host
 DEBUG_LOGGING_HOST_TESTS := $(addprefix $(HOST_TEST_OUTPUT_DIR)/debug-logging-,\
   default disabled enabled)
+CACHE_DIAGNOSTICS_HOST_TESTS := $(addprefix $(HOST_TEST_OUTPUT_DIR)/cache-diagnostics-logging-,\
+  default disabled cache-enabled semwait-enabled both-enabled)
 OBJC_TRACE_HOST_TESTS := $(addprefix $(HOST_TEST_OUTPUT_DIR)/objc-trace-,\
   default disabled enabled)
 BUILD_INFO_LOGGING_HOST_TESTS := $(addprefix $(HOST_TEST_OUTPUT_DIR)/build-info-logging-,\
   present missing)
 
 .PHONY: check-float-structs check-guest-bootstrap check-memory-hash \
-  check-coremedia-time-values-host check-debug-logging check-objc-trace check-build-info check-standalone \
+  check-coremedia-time-values-host check-debug-logging check-cache-diagnostics-logging check-objc-trace check-build-info check-standalone \
   check-guest-thumb-linker check-uikit-legacy-rootless-rotation-build \
   check-scalar-callback-signature check-guest-timer-queue check-legacy-nib-loading \
   check-mach-exception-ports check-uikit-background-tasks check-mediaplayer-stop \
@@ -223,6 +225,13 @@ check-debug-logging: $(DEBUG_LOGGING_HOST_TESTS)
 	"$(HOST_TEST_OUTPUT_DIR)/debug-logging-disabled"
 	"$(HOST_TEST_OUTPUT_DIR)/debug-logging-enabled"
 
+check-cache-diagnostics-logging: $(CACHE_DIAGNOSTICS_HOST_TESTS)
+	"$(HOST_TEST_OUTPUT_DIR)/cache-diagnostics-logging-default"
+	"$(HOST_TEST_OUTPUT_DIR)/cache-diagnostics-logging-disabled"
+	"$(HOST_TEST_OUTPUT_DIR)/cache-diagnostics-logging-cache-enabled"
+	"$(HOST_TEST_OUTPUT_DIR)/cache-diagnostics-logging-semwait-enabled"
+	"$(HOST_TEST_OUTPUT_DIR)/cache-diagnostics-logging-both-enabled"
+
 check-objc-trace: $(OBJC_TRACE_HOST_TESTS)
 	"$(HOST_TEST_OUTPUT_DIR)/objc-trace-default"
 	"$(HOST_TEST_OUTPUT_DIR)/objc-trace-disabled"
@@ -256,6 +265,31 @@ $(DEBUG_LOGGING_HOST_TESTS): debug_logging.c ../include/LC32DebugLog.h
 	@mkdir -p "$(HOST_TEST_OUTPUT_DIR)"
 	$(HOST_CC) $(HOST_CFLAGS) $(DEBUG_LOGGING_TEST_FLAGS) \
 		-I"$(abspath ../include)" debug_logging.c -o "$@"
+
+$(HOST_TEST_OUTPUT_DIR)/cache-diagnostics-logging-default: CACHE_DIAGNOSTICS_TEST_FLAGS := \
+  -ULC32_CACHE_DIAGNOSTICS -ULC32_SEMWAIT_DIAGNOSTICS \
+  -DLC32_TEST_EXPECT_CACHE_ENABLED=0 -DLC32_TEST_EXPECT_SEMWAIT_ENABLED=0
+$(HOST_TEST_OUTPUT_DIR)/cache-diagnostics-logging-disabled: CACHE_DIAGNOSTICS_TEST_FLAGS := \
+  -ULC32_CACHE_DIAGNOSTICS -DLC32_CACHE_DIAGNOSTICS=0 \
+  -ULC32_SEMWAIT_DIAGNOSTICS -DLC32_SEMWAIT_DIAGNOSTICS=0 \
+  -DLC32_TEST_EXPECT_CACHE_ENABLED=0 -DLC32_TEST_EXPECT_SEMWAIT_ENABLED=0
+$(HOST_TEST_OUTPUT_DIR)/cache-diagnostics-logging-cache-enabled: CACHE_DIAGNOSTICS_TEST_FLAGS := \
+  -ULC32_CACHE_DIAGNOSTICS -DLC32_CACHE_DIAGNOSTICS=1 \
+  -ULC32_SEMWAIT_DIAGNOSTICS -DLC32_SEMWAIT_DIAGNOSTICS=0 \
+  -DLC32_TEST_EXPECT_CACHE_ENABLED=1 -DLC32_TEST_EXPECT_SEMWAIT_ENABLED=0
+$(HOST_TEST_OUTPUT_DIR)/cache-diagnostics-logging-semwait-enabled: CACHE_DIAGNOSTICS_TEST_FLAGS := \
+  -ULC32_CACHE_DIAGNOSTICS -DLC32_CACHE_DIAGNOSTICS=0 \
+  -ULC32_SEMWAIT_DIAGNOSTICS -DLC32_SEMWAIT_DIAGNOSTICS=1 \
+  -DLC32_TEST_EXPECT_CACHE_ENABLED=0 -DLC32_TEST_EXPECT_SEMWAIT_ENABLED=1
+$(HOST_TEST_OUTPUT_DIR)/cache-diagnostics-logging-both-enabled: CACHE_DIAGNOSTICS_TEST_FLAGS := \
+  -ULC32_CACHE_DIAGNOSTICS -DLC32_CACHE_DIAGNOSTICS=1 \
+  -ULC32_SEMWAIT_DIAGNOSTICS -DLC32_SEMWAIT_DIAGNOSTICS=1 \
+  -DLC32_TEST_EXPECT_CACHE_ENABLED=1 -DLC32_TEST_EXPECT_SEMWAIT_ENABLED=1
+
+$(CACHE_DIAGNOSTICS_HOST_TESTS): cache_diagnostics_logging.c ../include/LC32DebugLog.h
+	@mkdir -p "$(HOST_TEST_OUTPUT_DIR)"
+	$(HOST_CC) $(HOST_CFLAGS) $(CACHE_DIAGNOSTICS_TEST_FLAGS) \
+		-I"$(abspath ../include)" cache_diagnostics_logging.c -o "$@"
 
 $(HOST_TEST_OUTPUT_DIR)/objc-trace-default: OBJC_TRACE_TEST_FLAGS := \
   -ULC32_OBJC_TRACE -DLC32_TEST_EXPECT_ENABLED=0

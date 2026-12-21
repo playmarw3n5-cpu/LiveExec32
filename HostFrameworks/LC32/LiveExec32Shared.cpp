@@ -953,6 +953,146 @@ void setupPathEnvs(char* argv0) {
     setenv("DYLD_PATH", path, 0);
 }
 
+#if LC32_CACHE_DIAGNOSTICS || LC32_PREPARE_GUEST_CACHES
+#if LC32_CACHE_DIAGNOSTICS
+static const char *GuestCacheOutcomeLabel(
+        LC32GuestBootstrap::GuestCacheOutcome outcome) {
+    using LC32GuestBootstrap::GuestCacheOutcome;
+    switch(outcome) {
+        case GuestCacheOutcome::Ready: return "ready";
+        case GuestCacheOutcome::Created: return "created";
+        case GuestCacheOutcome::Missing: return "missing";
+        case GuestCacheOutcome::Skipped: return "skipped";
+        case GuestCacheOutcome::Failed: return "failed";
+    }
+    return "unknown";
+}
+#endif
+
+static bool IsSharedGuestCacheHostPath(const std::string &path) {
+    return path == "/" || path == "/var/mobile" ||
+        path == "/private/var/mobile";
+}
+
+static void PrepareGuestCachesAtLaunch(
+        const std::string &guestHome, bool defaultFallback) {
+    using namespace LC32GuestBootstrap;
+    const bool createIfMissing = LC32_PREPARE_GUEST_CACHES != 0;
+    GuestCacheReport report;
+#if LC32_CACHE_DIAGNOSTICS
+    std::string translatedHostHome;
+#endif
+    std::string canonicalHostHome;
+
+    auto reject = [&](GuestCacheOutcome outcome, const char *stage,
+                      int error) {
+        report.outcome = outcome;
+        report.stage = stage;
+        report.error = error;
+    };
+
+    if(guestHome.empty() || guestHome[0] != '/' || guestHome == "/") {
+        reject(GuestCacheOutcome::Skipped, "policy", EINVAL);
+    } else if(defaultFallback ||
+            IsSharedGuestCacheHostPath(guestHome)) {
+        reject(GuestCacheOutcome::Skipped, "policy", EPERM);
+    } else {
+        char translated[PATH_MAX] = {};
+        errno = 0;
+        const bool translatedOK = sharedHandle.fs != nullptr &&
+            sharedHandle.fs->pathGuestToHost(
+                guestHome.c_str(), translated);
+        const int translateError = translatedOK ? 0 :
+            (errno != 0 ? errno : EINVAL);
+        if(!translatedOK) {
+            reject(GuestCacheOutcome::Failed, "home", translateError);
+        } else {
+#if LC32_CACHE_DIAGNOSTICS
+            translatedHostHome = translated;
+#endif
+            char resolvedGuest[PATH_MAX] = {};
+            char resolvedHost[PATH_MAX] = {};
+            errno = 0;
+            const bool guestResolved =
+                realpath(guestHome.c_str(), resolvedGuest) != nullptr;
+            const int guestResolveError = guestResolved ? 0 :
+                (errno != 0 ? errno : ENOENT);
+            errno = 0;
+            const bool hostResolved = guestResolved &&
+                realpath(translated, resolvedHost) != nullptr;
+            const int hostResolveError = hostResolved ? 0 :
+                (errno != 0 ? errno : ENOENT);
+            if(!guestResolved) {
+                reject(GuestCacheOutcome::Failed, "home",
+                    guestResolveError);
+            } else if(!hostResolved) {
+                reject(GuestCacheOutcome::Failed, "home",
+                    hostResolveError);
+            } else if(IsSharedGuestCacheHostPath(resolvedGuest) ||
+                    IsSharedGuestCacheHostPath(resolvedHost)) {
+                reject(GuestCacheOutcome::Skipped, "policy", EPERM);
+            } else if(strcmp(resolvedGuest, resolvedHost) != 0) {
+                // Refuse a silent RootFS fallback or any mapping that does
+                // not identify the same host directory as the selected home.
+                reject(GuestCacheOutcome::Failed, "home", EXDEV);
+            } else {
+                canonicalHostHome = resolvedHost;
+                report = EnsureGuestCacheDirectory(
+                    canonicalHostHome, createIfMissing);
+                report.hostHome = canonicalHostHome;
+            }
+        }
+    }
+
+#if LC32_CACHE_DIAGNOSTICS
+    const bool mappingVerified = !canonicalHostHome.empty();
+    LC32_CACHE_DIAG_PRINTF(
+        "launch pid=%d uid=%u euid=%u guest_home=%s host_home=%s "
+        "canonical_home=%s map_verified=%d default_fallback=%d "
+        "home_stat=%u:%u:%04o\n",
+        static_cast<int>(getpid()),
+        static_cast<unsigned>(getuid()),
+        static_cast<unsigned>(geteuid()),
+        guestHome.empty() ? "<empty>" : guestHome.c_str(),
+        translatedHostHome.empty() ? "<none>" : translatedHostHome.c_str(),
+        mappingVerified ? canonicalHostHome.c_str() : "<unverified>",
+        mappingVerified ? 1 : 0,
+        defaultFallback ? 1 : 0,
+        report.homeUid, report.homeGid, report.homeMode);
+    LC32_CACHE_DIAG_PRINTF(
+        "cache_prepare pid=%d outcome=%s stage=%s errno=%d "
+        "library_existed=%d caches_existed=%d created_library=%d "
+        "created_caches=%d home_uid=%u home_gid=%u home_mode=%04o "
+        "library_uid=%u library_gid=%u library_mode=%04o "
+        "caches_uid=%u caches_gid=%u caches_mode=%04o\n",
+        static_cast<int>(getpid()),
+        GuestCacheOutcomeLabel(report.outcome),
+        report.stage != nullptr ? report.stage : "home",
+        report.error,
+        report.libraryExisted ? 1 : 0,
+        report.cachesExisted ? 1 : 0,
+        report.createdLibrary ? 1 : 0,
+        report.createdCaches ? 1 : 0,
+        report.homeUid, report.homeGid, report.homeMode,
+        report.libraryUid, report.libraryGid, report.libraryMode,
+        report.cachesUid, report.cachesGid, report.cachesMode);
+#endif
+#if !LC32_CACHE_DIAGNOSTICS && LC32_PREPARE_GUEST_CACHES
+    if(report.outcome == GuestCacheOutcome::Failed) {
+        const int error = report.error != 0 ? report.error : EIO;
+        fprintf(stderr,
+            "LC32: guest cache preparation failed stage=%s errno=%d (%s) "
+            "home=%s\n",
+            report.stage != nullptr ? report.stage : "home",
+            error, strerror(error),
+            canonicalHostHome.empty() ? guestHome.c_str() :
+                canonicalHostHome.c_str());
+    }
+#endif
+    (void)report;
+}
+#endif
+
 int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     if(argc < 2 || argv == nullptr || argv[0] == nullptr ||
             argv[1] == nullptr) {
@@ -1045,6 +1185,10 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
         sharedHandle.fs->addMountpoint(guestHome, guestHome);
     }
     setenv("LC32_GUEST_HOME", guestHome.c_str(), 1);
+#if LC32_CACHE_DIAGNOSTICS || LC32_PREPARE_GUEST_CACHES
+    PrepareGuestCachesAtLaunch(guestHome,
+        configuredGuestHome.empty() && guestHome == "/var/mobile");
+#endif
 
     /* Publish the executable only after its load commands have populated the
      * SDK version. UIKit uses presence of this environment value as the

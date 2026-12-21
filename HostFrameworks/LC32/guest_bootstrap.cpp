@@ -144,6 +144,36 @@ int EnsureDirectBundleAlias(int home, const char *name, const char *relativeTarg
     return errno == EEXIST ? checkExistingAlias() : errno;
 }
 
+bool IsSharedGuestCacheHome(const std::string &path) {
+    return path == "/" || path == "/var/mobile" ||
+        path == "/private/var/mobile";
+}
+
+bool IsCanonicalGuestCacheHomePath(const std::string &path) {
+    // The launch wrapper passes a realpath-resolved host directory. Reject
+    // noncanonical spellings here as well so a direct caller cannot smuggle
+    // aliases, trailing slashes, or dot components into the walk.
+    if(path.empty() || path.front() != '/' || path.back() == '/') {
+        return false;
+    }
+    if(path.find('\0') != std::string::npos) return false;
+    std::size_t componentStart = 1;
+    while(componentStart < path.size()) {
+        std::size_t componentEnd = path.find('/', componentStart);
+        if(componentEnd == std::string::npos) componentEnd = path.size();
+        const std::size_t length = componentEnd - componentStart;
+        if(length == 0) return false;
+        if(length == 1 && path[componentStart] == '.') return false;
+        if(length == 2 && path[componentStart] == '.' &&
+                path[componentStart + 1] == '.') {
+            return false;
+        }
+        if(componentEnd == path.size()) break;
+        componentStart = componentEnd + 1;
+    }
+    return true;
+}
+
 std::string RelativeBundleTarget(const char *resolvedHome,
                                  const char *resolvedBundle) {
     // Canonical paths avoid counting symlink aliases (including /var) as
@@ -258,6 +288,159 @@ int EnsureLegacyBundleLayout(
     const std::string namedAlias = executableName + ".app";
     return EnsureDirectBundleAlias(home.value, namedAlias.c_str(),
         relativeTarget.c_str(), bundleMetadata);
+}
+
+bool IsGuestCacheHomeOwnerEligible(
+        std::uint32_t homeUid, std::uint32_t effectiveUid) {
+    return effectiveUid != 0 && homeUid == effectiveUid;
+}
+
+GuestCacheReport EnsureGuestCacheDirectory(
+        const std::string &hostHome, bool createIfMissing) {
+    GuestCacheReport report;
+    report.hostHome = hostHome;
+    const uid_t effectiveUid = geteuid();
+    if(!IsCanonicalGuestCacheHomePath(hostHome) ||
+            IsSharedGuestCacheHome(hostHome)) {
+        report.outcome = GuestCacheOutcome::Skipped;
+        report.stage = "policy";
+        report.error = IsSharedGuestCacheHome(hostHome) ? EPERM : EINVAL;
+        return report;
+    }
+    if(createIfMissing && effectiveUid == 0) {
+        report.outcome = GuestCacheOutcome::Skipped;
+        report.stage = "policy";
+        report.error = EPERM;
+        return report;
+    }
+
+    DirectoryDescriptor home{open(hostHome.c_str(),
+        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if(home.value < 0) {
+        report.outcome = GuestCacheOutcome::Failed;
+        report.stage = "home";
+        report.error = errno;
+        return report;
+    }
+    struct stat homeMetadata = {};
+    if(fstat(home.value, &homeMetadata) != 0) {
+        report.outcome = GuestCacheOutcome::Failed;
+        report.stage = "home";
+        report.error = errno;
+        return report;
+    }
+    report.homeUid = static_cast<unsigned int>(homeMetadata.st_uid);
+    report.homeGid = static_cast<unsigned int>(homeMetadata.st_gid);
+    report.homeMode = static_cast<unsigned int>(homeMetadata.st_mode & 0777);
+    if(!S_ISDIR(homeMetadata.st_mode)) {
+        report.outcome = GuestCacheOutcome::Failed;
+        report.stage = "home";
+        report.error = ENOTDIR;
+        return report;
+    }
+    // Traversal is allowed for a read-only inspection of a directory owned by
+    // the effective user. Automatic creation additionally rejects root.
+    if(homeMetadata.st_uid != effectiveUid) {
+        report.outcome = GuestCacheOutcome::Skipped;
+        report.stage = "policy";
+        report.error = EPERM;
+        return report;
+    }
+    if(createIfMissing && !IsGuestCacheHomeOwnerEligible(
+            static_cast<std::uint32_t>(homeMetadata.st_uid),
+            static_cast<std::uint32_t>(effectiveUid))) {
+        report.outcome = GuestCacheOutcome::Skipped;
+        report.stage = "policy";
+        report.error = EPERM;
+        return report;
+    }
+
+    DirectoryDescriptor library{-1};
+    DirectoryDescriptor caches{-1};
+    auto ensureChild = [&](int parentFd, const char *name,
+                           bool *existed, bool *created,
+                           unsigned int *uid, unsigned int *gid,
+                           unsigned int *mode, bool *missingWithoutCreation,
+                           DirectoryDescriptor *child) -> int {
+        *missingWithoutCreation = false;
+        child->value = openat(parentFd, name,
+            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if(child->value >= 0) {
+            *existed = true;
+        } else {
+            const int openError = errno;
+            if(openError != ENOENT) return openError;
+            if(!createIfMissing) {
+                *missingWithoutCreation = true;
+                return ENOENT;
+            }
+            if(mkdirat(parentFd, name, 0700) != 0) {
+                if(errno != EEXIST) return errno;
+                // A concurrent launch created the entry after our lookup.
+                // Treat it as pre-existing and never chmod it.
+                child->value = openat(parentFd, name,
+                    O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+                if(child->value < 0) return errno;
+                *existed = true;
+            } else {
+                *created = true;
+                child->value = openat(parentFd, name,
+                    O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+                if(child->value < 0 && errno == EACCES) {
+                    // A restrictive umask can strip search permission from a
+                    // directory we just created. Restore only this new entry,
+                    // without following links, before opening it again.
+                    if(fchmodat(parentFd, name, 0700,
+                            AT_SYMLINK_NOFOLLOW) != 0) return errno;
+                    child->value = openat(parentFd, name,
+                        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+                }
+                if(child->value < 0) return errno;
+            }
+        }
+        struct stat metadata = {};
+        if(fstat(child->value, &metadata) != 0) return errno;
+        if(!S_ISDIR(metadata.st_mode)) return ENOTDIR;
+        if(metadata.st_uid != effectiveUid) return EPERM;
+        if(*created && (metadata.st_mode & S_IRWXU) != S_IRWXU) {
+            if(fchmod(child->value, 0700) != 0) return errno;
+            if(fstat(child->value, &metadata) != 0) return errno;
+        }
+        *uid = static_cast<unsigned int>(metadata.st_uid);
+        *gid = static_cast<unsigned int>(metadata.st_gid);
+        *mode = static_cast<unsigned int>(metadata.st_mode & 0777);
+        return 0;
+    };
+
+    bool missingWithoutCreation = false;
+    int error = ensureChild(home.value, "Library",
+        &report.libraryExisted, &report.createdLibrary,
+        &report.libraryUid, &report.libraryGid, &report.libraryMode,
+        &missingWithoutCreation, &library);
+    if(error != 0) {
+        report.outcome = missingWithoutCreation ?
+            GuestCacheOutcome::Missing : GuestCacheOutcome::Failed;
+        report.stage = "library";
+        report.error = error;
+        return report;
+    }
+    error = ensureChild(library.value, "Caches",
+        &report.cachesExisted, &report.createdCaches,
+        &report.cachesUid, &report.cachesGid, &report.cachesMode,
+        &missingWithoutCreation, &caches);
+    if(error != 0) {
+        report.outcome = missingWithoutCreation ?
+            GuestCacheOutcome::Missing : GuestCacheOutcome::Failed;
+        report.stage = "caches";
+        report.error = error;
+        return report;
+    }
+
+    report.outcome = (report.createdLibrary || report.createdCaches) ?
+        GuestCacheOutcome::Created : GuestCacheOutcome::Ready;
+    report.stage = "caches";
+    report.error = 0;
+    return report;
 }
 
 EnvironmentSelection CollectEnvironment(char *const environment[]) {

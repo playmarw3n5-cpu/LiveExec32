@@ -349,10 +349,35 @@ int guest_shm_open(u32 guest_name, int oflag, int mode) {
     const int copy_error = LC32CopyGuestCString(
         guest_name, host_name);
     if(copy_error != 0) {
+#if LC32_CACHE_DIAGNOSTICS
+        const int saved_errno = errno;
+        LC32_CACHE_DIAG_PRINTF(
+            "shm_open pid=%d name=<copy-error> host_name=<copy-error> "
+            "copy_error=%d oflag=%#x mode=%#o result=%d failed=1 "
+            "errno=%d stage=copy\n",
+            static_cast<int>(getpid()), copy_error,
+            static_cast<unsigned>(oflag), static_cast<unsigned>(mode),
+            copy_error, copy_error);
+        errno = saved_errno;
+#endif
         return return_with_carry_direct(copy_error, true);
     }
     LC32_DEBUG_PRINTF("LC32: shm_open %s\n", host_name);
+#if LC32_CACHE_DIAGNOSTICS
+    const int result = syscallRetCarry(SYS_shm_open, host_name, oflag, mode);
+    const bool failed = threadHandle.cpsr->hasCarry();
+    const int saved_errno = errno;
+    LC32_CACHE_DIAG_PRINTF(
+        "shm_open pid=%d name=%s host_name=%s oflag=%#x mode=%#o "
+        "result=%d failed=%d errno=%d\n",
+        static_cast<int>(getpid()), host_name, host_name,
+        static_cast<unsigned>(oflag), static_cast<unsigned>(mode),
+        result, failed ? 1 : 0, failed ? result : 0);
+    errno = saved_errno;
+    return result;
+#else
     return syscallRetCarry(SYS_shm_open, host_name, oflag, mode);
+#endif
 }
 
 int     guest_pthread_getugid_np(u32 uid, u32 gid) {
@@ -4201,9 +4226,42 @@ int guest_mkdir(u32 guest_path, mode_t mode) {
     char host_path[PATH_MAX];
     const int path_error = LC32GuestPathToHost(guest_path, host_path);
     if(path_error != 0) {
+#if LC32_CACHE_DIAGNOSTICS
+        const int saved_errno = errno;
+        char guest_path_copy[PATH_MAX] = {};
+        const int copy_error = LC32CopyGuestCString(
+            guest_path, guest_path_copy);
+        LC32_CACHE_DIAG_PRINTF(
+            "mkdir pid=%d guest=%s host=<none> guest_copy_error=%d "
+            "mode=%#o result=%d failed=1 errno=%d stage=translate\n",
+            static_cast<int>(getpid()),
+            copy_error == 0 ? guest_path_copy : "<copy-error>",
+            copy_error, static_cast<unsigned>(mode), path_error,
+            path_error);
+        errno = saved_errno;
+#endif
         return return_with_carry_direct(path_error, true);
     }
+#if LC32_CACHE_DIAGNOSTICS
+    const int result = syscallRetCarry(
+        SYS_mkdir, host_path, mode, 0,0,0,0,0);
+    const bool failed = threadHandle.cpsr->hasCarry();
+    const int saved_errno = errno;
+    char guest_path_copy[PATH_MAX] = {};
+    const int copy_error = LC32CopyGuestCString(
+        guest_path, guest_path_copy);
+    LC32_CACHE_DIAG_PRINTF(
+        "mkdir pid=%d guest=%s host=%s guest_copy_error=%d mode=%#o "
+        "result=%d failed=%d errno=%d\n",
+        static_cast<int>(getpid()),
+        copy_error == 0 ? guest_path_copy : "<copy-error>",
+        host_path, copy_error, static_cast<unsigned>(mode), result,
+        failed ? 1 : 0, failed ? result : 0);
+    errno = saved_errno;
+    return result;
+#else
     return syscallRetCarry(SYS_mkdir, host_path, mode, 0,0,0,0,0);
+#endif
 }
 
 int guest_setxattr(u32 guest_path, u32 guest_name, u32 guest_value,

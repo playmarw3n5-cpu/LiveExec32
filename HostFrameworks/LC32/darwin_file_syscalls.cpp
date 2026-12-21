@@ -420,11 +420,33 @@ int guest_truncate(u32 guest_path, off_t length) {
 int guest_shm_unlink(u32 guest_name) {
     char name[PATH_MAX];
     const int error = GuestName(guest_name, name);
-    if (error != 0) {
+    if(error != 0) {
+#if LC32_CACHE_DIAGNOSTICS
+        const int saved_errno = errno;
+        LC32_CACHE_DIAG_PRINTF(
+            "shm_unlink pid=%d name=<copy-error> host_name=<copy-error> "
+            "copy_error=%d result=%d failed=1 errno=%d stage=copy\n",
+            static_cast<int>(getpid()), error, error, error);
+        errno = saved_errno;
+#endif
         return return_with_carry_direct(error, true);
     }
+#if LC32_CACHE_DIAGNOSTICS
+    const int result = syscallRetCarry(
+        SYS_shm_unlink, name, 0, 0, 0, 0, 0, 0);
+    const bool failed = threadHandle.cpsr->hasCarry();
+    const int saved_errno = errno;
+    LC32_CACHE_DIAG_PRINTF(
+        "shm_unlink pid=%d name=%s host_name=%s result=%d failed=%d "
+        "errno=%d\n",
+        static_cast<int>(getpid()), name, name, result,
+        failed ? 1 : 0, failed ? result : 0);
+    errno = saved_errno;
+    return result;
+#else
     return syscallRetCarry(
         SYS_shm_unlink, name, 0, 0, 0, 0, 0, 0);
+#endif
 }
 
 ssize_t guest_getxattr(u32 guest_path, u32 guest_name,

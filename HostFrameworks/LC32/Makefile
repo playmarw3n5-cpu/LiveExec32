@@ -9,6 +9,11 @@ OPTFLAG = -O2
 # Verbose bridge, loader, memory, and syscall traces are opt-in, independent
 # of optimization or debug symbols. Errors remain enabled in every build.
 LC32_DEBUG_LOGS ?= 0
+# Lab-only cache inspection/preparation and syscall-shape diagnostics stay
+# disabled unless explicitly built with these flags.
+LC32_CACHE_DIAGNOSTICS ?= 0
+LC32_PREPARE_GUEST_CACHES ?= 0
+LC32_SEMWAIT_DIAGNOSTICS ?= 0
 # Generated after a successful guest UIKit build; no separate host mode flag.
 LC32_GUEST_OVERRIDE_HEADER := $(abspath ../../GuestMakefile/.theos/override.h)
 # The root app signs the embedded copy after its optional Catalyst rewrite.
@@ -83,6 +88,9 @@ LiveExec32Shared_FILES = \
 LiveExec32Shared_CFLAGS = \
 	-I. -I$(DYNARMIC_ROOT)/src -I../../include -DDYNARMIC_MASTER \
 	-I../../External/mini-gdbstub/include -DLC32_DEBUG_LOGS=$(LC32_DEBUG_LOGS) \
+	-DLC32_CACHE_DIAGNOSTICS=$(LC32_CACHE_DIAGNOSTICS) \
+	-DLC32_PREPARE_GUEST_CACHES=$(LC32_PREPARE_GUEST_CACHES) \
+	-DLC32_SEMWAIT_DIAGNOSTICS=$(LC32_SEMWAIT_DIAGNOSTICS) \
 	-include "$(LC32_GUEST_OVERRIDE_HEADER)"
 LiveExec32Shared_CCFLAGS = -std=c++17
 crash_exception.mm_CFLAGS = -fobjc-arc

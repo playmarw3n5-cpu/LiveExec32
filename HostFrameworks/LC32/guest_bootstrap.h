@@ -8,10 +8,48 @@
 #include <vector>
 #include "../../include/LC32LegacyBundleLayout.h"
 
+#ifndef LC32_PREPARE_GUEST_CACHES
+#define LC32_PREPARE_GUEST_CACHES 0
+#endif
+
 namespace LC32GuestBootstrap {
 
 inline constexpr char EnvironmentPrefix[] = "LC32_GUEST_ENV_";
 inline constexpr std::size_t InitialStackGap = 0x1000;
+
+// The cache-preparation helper accepts only an already verified, canonical
+// host home. It never resolves guest mounts or follows symlinks. A new
+// directory is created privately (0700) with descriptor-relative operations;
+// existing entries are never chmod/chown'd, replaced, or recursively removed.
+enum class GuestCacheOutcome { Ready, Created, Missing, Skipped, Failed };
+
+struct GuestCacheReport {
+    GuestCacheOutcome outcome = GuestCacheOutcome::Skipped;
+    std::string hostHome;
+    bool libraryExisted = false;
+    bool cachesExisted = false;
+    bool createdLibrary = false;
+    bool createdCaches = false;
+    unsigned int homeUid = 0;
+    unsigned int homeGid = 0;
+    unsigned int homeMode = 0;
+    unsigned int libraryUid = 0;
+    unsigned int libraryGid = 0;
+    unsigned int libraryMode = 0;
+    unsigned int cachesUid = 0;
+    unsigned int cachesGid = 0;
+    unsigned int cachesMode = 0;
+    const char *stage = "home";
+    int error = 0;
+};
+
+// Automatic creation requires a non-root effective user that owns the home.
+// Kept separate so policy can be tested without changing ownership.
+bool IsGuestCacheHomeOwnerEligible(
+    std::uint32_t homeUid, std::uint32_t effectiveUid);
+
+GuestCacheReport EnsureGuestCacheDirectory(
+    const std::string &hostHome, bool createIfMissing);
 
 // LiveContainer's HOME is the selected guest data container, while its
 // Foundation home can still identify the outer container. Return an owning

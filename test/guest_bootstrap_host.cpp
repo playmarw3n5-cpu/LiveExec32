@@ -160,6 +160,113 @@ bool EntryExists(const std::string &path) {
     return lstat(path.c_str(), &metadata) == 0;
 }
 
+struct EntrySnapshot {
+    bool exists = false;
+    dev_t device = 0;
+    ino_t inode = 0;
+    mode_t mode = 0;
+    uid_t owner = 0;
+    gid_t group = 0;
+};
+
+EntrySnapshot SnapshotEntry(const std::string &path) {
+    struct stat metadata = {};
+    EntrySnapshot snapshot;
+    if(lstat(path.c_str(), &metadata) != 0) return snapshot;
+    snapshot.exists = true;
+    snapshot.device = metadata.st_dev;
+    snapshot.inode = metadata.st_ino;
+    snapshot.mode = metadata.st_mode;
+    snapshot.owner = metadata.st_uid;
+    snapshot.group = metadata.st_gid;
+    return snapshot;
+}
+
+bool SameEntryMetadata(const EntrySnapshot &left,
+                       const EntrySnapshot &right) {
+    return left.exists && right.exists &&
+        left.device == right.device && left.inode == right.inode &&
+        left.mode == right.mode && left.owner == right.owner &&
+        left.group == right.group;
+}
+
+std::vector<std::string> DirectoryEntries(const std::string &path) {
+    std::vector<std::string> entries;
+    DIR *directory = opendir(path.c_str());
+    CHECK(directory != nullptr);
+    if(!directory) return entries;
+    errno = 0;
+    while(struct dirent *entry = readdir(directory)) {
+        if(strcmp(entry->d_name, ".") == 0 ||
+                strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        entries.emplace_back(entry->d_name);
+    }
+    CHECK(errno == 0);
+    CHECK(closedir(directory) == 0);
+    std::sort(entries.begin(), entries.end());
+    return entries;
+}
+
+std::string ReadFile(const std::string &path) {
+    const int descriptor = open(path.c_str(), O_RDONLY);
+    CHECK(descriptor >= 0);
+    if(descriptor < 0) return {};
+    std::string result;
+    char buffer[256];
+    for(;;) {
+        const ssize_t count = read(descriptor, buffer, sizeof(buffer));
+        if(count > 0) {
+            result.append(buffer, static_cast<std::size_t>(count));
+            continue;
+        }
+        CHECK(count == 0);
+        break;
+    }
+    CHECK(close(descriptor) == 0);
+    return result;
+}
+
+void WriteFile(const std::string &path, const std::string &content) {
+    const int descriptor = open(path.c_str(), O_WRONLY | O_TRUNC);
+    CHECK(descriptor >= 0);
+    if(descriptor < 0) return;
+    std::size_t offset = 0;
+    while(offset < content.size()) {
+        const ssize_t written = write(descriptor, content.data() + offset,
+            content.size() - offset);
+        CHECK(written > 0);
+        if(written <= 0) break;
+        offset += static_cast<std::size_t>(written);
+    }
+    CHECK(close(descriptor) == 0);
+}
+
+struct UmaskGuard {
+    mode_t previous;
+    explicit UmaskGuard(mode_t mask) : previous(umask(mask)) {}
+    ~UmaskGuard() { (void)umask(previous); }
+    UmaskGuard(const UmaskGuard &) = delete;
+    UmaskGuard &operator=(const UmaskGuard &) = delete;
+};
+
+void CheckReportStage(
+        const LC32GuestBootstrap::GuestCacheReport &report,
+        const char *expected) {
+    CHECK(report.stage != nullptr);
+    CHECK(report.stage != nullptr &&
+          strcmp(report.stage, expected) == 0);
+}
+
+void CheckCreatedDirectory(const std::string &path) {
+    const EntrySnapshot snapshot = SnapshotEntry(path);
+    CHECK(snapshot.exists);
+    CHECK(S_ISDIR(snapshot.mode));
+    CHECK(snapshot.owner == geteuid());
+    CHECK((snapshot.mode & 0777) == 0700);
+}
+
 void TestConfiguredHomeResolution() {
     using LC32GuestBootstrap::SelectConfiguredHomeDirectory;
     BundleLayoutFixture fixture;
@@ -842,6 +949,439 @@ void TestStackExhaustion() {
     CHECK(!error.empty());
 }
 
+void TestGuestCacheInspectMissingLibrary() {
+    using namespace LC32GuestBootstrap;
+    BundleLayoutFixture fixture;
+    if(fixture.root.empty()) return;
+    const std::string library = fixture.home + "/Library";
+
+    const GuestCacheReport report =
+        EnsureGuestCacheDirectory(fixture.home, false);
+    CHECK(report.hostHome == fixture.home);
+    CHECK(report.outcome == GuestCacheOutcome::Missing);
+    CheckReportStage(report, "library");
+    CHECK(report.error == ENOENT);
+    CHECK(!report.libraryExisted);
+    CHECK(!report.cachesExisted);
+    CHECK(!report.createdLibrary);
+    CHECK(!report.createdCaches);
+    CHECK(report.homeUid == static_cast<unsigned>(geteuid()));
+    CHECK(!EntryExists(library));
+    CHECK(DirectoryEntries(fixture.home).empty());
+}
+
+void TestGuestCacheInspectMissingCaches() {
+    using namespace LC32GuestBootstrap;
+    BundleLayoutFixture fixture;
+    if(fixture.root.empty()) return;
+    const std::string library = fixture.home + "/Library";
+    fixture.MakeDirectory(library);
+    const EntrySnapshot libraryBefore = SnapshotEntry(library);
+
+    const GuestCacheReport report =
+        EnsureGuestCacheDirectory(fixture.home, false);
+    CHECK(report.outcome == GuestCacheOutcome::Missing);
+    CheckReportStage(report, "caches");
+    CHECK(report.error == ENOENT);
+    CHECK(report.libraryExisted);
+    CHECK(!report.cachesExisted);
+    CHECK(!report.createdLibrary);
+    CHECK(!report.createdCaches);
+    CHECK(report.libraryUid == static_cast<unsigned>(geteuid()));
+    CHECK(report.libraryMode ==
+          static_cast<unsigned>(libraryBefore.mode & 0777));
+    CHECK(SameEntryMetadata(libraryBefore, SnapshotEntry(library)));
+    CHECK(DirectoryEntries(fixture.home) ==
+          std::vector<std::string>{"Library"});
+    CHECK(DirectoryEntries(library).empty());
+}
+
+void TestGuestCacheRepairCachesIdempotent() {
+    using namespace LC32GuestBootstrap;
+    BundleLayoutFixture fixture;
+    if(fixture.root.empty()) return;
+    const std::string library = fixture.home + "/Library";
+    const std::string caches = library + "/Caches";
+    fixture.MakeDirectory(library);
+    fixture.Track(caches, true);
+    const EntrySnapshot libraryBefore = SnapshotEntry(library);
+
+    const GuestCacheReport created =
+        EnsureGuestCacheDirectory(fixture.home, true);
+    CHECK(created.outcome == GuestCacheOutcome::Created);
+    CheckReportStage(created, "caches");
+    CHECK(created.error == 0);
+    CHECK(created.libraryExisted);
+    CHECK(!created.cachesExisted);
+    CHECK(!created.createdLibrary);
+    CHECK(created.createdCaches);
+    CHECK(created.cachesUid == static_cast<unsigned>(geteuid()));
+    CHECK(created.cachesMode == 0700u);
+    CheckCreatedDirectory(caches);
+    CHECK(SameEntryMetadata(libraryBefore, SnapshotEntry(library)));
+    CHECK(DirectoryEntries(fixture.home) ==
+          std::vector<std::string>{"Library"});
+    CHECK(DirectoryEntries(library) ==
+          std::vector<std::string>{"Caches"});
+    CHECK(DirectoryEntries(caches).empty());
+
+    const EntrySnapshot cachesBefore = SnapshotEntry(caches);
+    const GuestCacheReport repeated =
+        EnsureGuestCacheDirectory(fixture.home, true);
+    CHECK(repeated.outcome == GuestCacheOutcome::Ready);
+    CheckReportStage(repeated, "caches");
+    CHECK(repeated.error == 0);
+    CHECK(repeated.libraryExisted);
+    CHECK(repeated.cachesExisted);
+    CHECK(!repeated.createdLibrary);
+    CHECK(!repeated.createdCaches);
+    CHECK(repeated.cachesMode == 0700u);
+    CHECK(SameEntryMetadata(cachesBefore, SnapshotEntry(caches)));
+    CHECK(SameEntryMetadata(libraryBefore, SnapshotEntry(library)));
+    CHECK(DirectoryEntries(library) ==
+          std::vector<std::string>{"Caches"});
+}
+
+void TestGuestCacheRepairCreatesLibraryAndCaches() {
+    using namespace LC32GuestBootstrap;
+    BundleLayoutFixture fixture;
+    if(fixture.root.empty()) return;
+    const std::string library = fixture.home + "/Library";
+    const std::string caches = library + "/Caches";
+    fixture.Track(library, true);
+    fixture.Track(caches, true);
+
+    const GuestCacheReport report =
+        EnsureGuestCacheDirectory(fixture.home, true);
+    CHECK(report.outcome == GuestCacheOutcome::Created);
+    CheckReportStage(report, "caches");
+    CHECK(report.error == 0);
+    CHECK(!report.libraryExisted);
+    CHECK(!report.cachesExisted);
+    CHECK(report.createdLibrary);
+    CHECK(report.createdCaches);
+    CHECK(report.libraryUid == static_cast<unsigned>(geteuid()));
+    CHECK(report.cachesUid == static_cast<unsigned>(geteuid()));
+    CHECK(report.libraryMode == 0700u);
+    CHECK(report.cachesMode == 0700u);
+    CheckCreatedDirectory(library);
+    CheckCreatedDirectory(caches);
+    CHECK(DirectoryEntries(fixture.home) ==
+          std::vector<std::string>{"Library"});
+    CHECK(DirectoryEntries(library) ==
+          std::vector<std::string>{"Caches"});
+    CHECK(DirectoryEntries(caches).empty());
+}
+
+void TestGuestCachePreservesExistingCaches() {
+    using namespace LC32GuestBootstrap;
+    BundleLayoutFixture fixture;
+    if(fixture.root.empty()) return;
+    const std::string library = fixture.home + "/Library";
+    const std::string caches = library + "/Caches";
+    const std::string sentinel = caches + "/sentinel";
+    fixture.MakeDirectory(library);
+    fixture.MakeDirectory(caches);
+    fixture.MakeFile(sentinel);
+    CHECK(chmod(library.c_str(), 0750) == 0);
+    CHECK(chmod(caches.c_str(), 0710) == 0);
+    WriteFile(sentinel, "cache sentinel contents\n");
+
+    const EntrySnapshot libraryBefore = SnapshotEntry(library);
+    const EntrySnapshot cachesBefore = SnapshotEntry(caches);
+    const EntrySnapshot sentinelBefore = SnapshotEntry(sentinel);
+    const GuestCacheReport report =
+        EnsureGuestCacheDirectory(fixture.home, true);
+    CHECK(report.outcome == GuestCacheOutcome::Ready);
+    CheckReportStage(report, "caches");
+    CHECK(report.error == 0);
+    CHECK(report.libraryExisted);
+    CHECK(report.cachesExisted);
+    CHECK(!report.createdLibrary);
+    CHECK(!report.createdCaches);
+    CHECK(report.libraryMode == 0750u);
+    CHECK(report.cachesMode == 0710u);
+    CHECK(SameEntryMetadata(libraryBefore, SnapshotEntry(library)));
+    CHECK(SameEntryMetadata(cachesBefore, SnapshotEntry(caches)));
+    CHECK(SameEntryMetadata(sentinelBefore, SnapshotEntry(sentinel)));
+    CHECK(ReadFile(sentinel) == "cache sentinel contents\n");
+    CHECK(DirectoryEntries(library) ==
+          std::vector<std::string>{"Caches"});
+    CHECK(DirectoryEntries(caches) ==
+          std::vector<std::string>{"sentinel"});
+}
+
+void TestGuestCacheEntryTypeRefusals() {
+    using namespace LC32GuestBootstrap;
+    for(int kind = 0; kind < 4; ++kind) {
+        BundleLayoutFixture fixture;
+        if(fixture.root.empty()) return;
+        const std::string library = fixture.home + "/Library";
+        const std::string caches = library + "/Caches";
+        const std::string outside = fixture.root + "/Outside";
+        const bool conflictAtLibrary = kind < 2;
+        const bool conflictIsSymlink = (kind % 2) != 0;
+        fixture.MakeDirectory(outside);
+        if(conflictAtLibrary) {
+            if(conflictIsSymlink) fixture.MakeLink(outside, library);
+            else fixture.MakeFile(library);
+        } else {
+            fixture.MakeDirectory(library);
+            if(conflictIsSymlink) fixture.MakeLink(outside, caches);
+            else fixture.MakeFile(caches);
+        }
+        const std::string conflict =
+            conflictAtLibrary ? library : caches;
+        const EntrySnapshot conflictBefore = SnapshotEntry(conflict);
+        const EntrySnapshot homeBefore = SnapshotEntry(fixture.home);
+        const EntrySnapshot libraryBefore = conflictAtLibrary ?
+            EntrySnapshot{} : SnapshotEntry(library);
+        const std::string linkTargetBefore = conflictIsSymlink ?
+            ReadLink(conflict) : std::string();
+        if(conflictIsSymlink) {
+            CHECK(linkTargetBefore == outside);
+        }
+
+        for(bool createIfMissing : {false, true}) {
+            const GuestCacheReport report = EnsureGuestCacheDirectory(
+                fixture.home, createIfMissing);
+            CHECK(report.outcome == GuestCacheOutcome::Failed);
+            CheckReportStage(report,
+                conflictAtLibrary ? "library" : "caches");
+            if(conflictIsSymlink) {
+                CHECK(report.error == ELOOP ||
+                      report.error == ENOTDIR);
+            } else {
+                CHECK(report.error == ENOTDIR);
+            }
+            CHECK(!report.createdLibrary);
+            CHECK(!report.createdCaches);
+            CHECK(report.libraryExisted == !conflictAtLibrary);
+            CHECK(!report.cachesExisted);
+            CHECK(SameEntryMetadata(
+                conflictBefore, SnapshotEntry(conflict)));
+            CHECK(SameEntryMetadata(
+                homeBefore, SnapshotEntry(fixture.home)));
+            if(conflictIsSymlink) {
+                CHECK(ReadLink(conflict) == linkTargetBefore);
+            } else {
+                CHECK(S_ISREG(conflictBefore.mode));
+            }
+            if(conflictAtLibrary) {
+                CHECK(DirectoryEntries(fixture.home) ==
+                      std::vector<std::string>{"Library"});
+            } else {
+                CHECK(SameEntryMetadata(
+                    libraryBefore, SnapshotEntry(library)));
+                CHECK(DirectoryEntries(fixture.home) ==
+                      std::vector<std::string>{"Library"});
+                CHECK(DirectoryEntries(library) ==
+                      std::vector<std::string>{"Caches"});
+            }
+            CHECK(DirectoryEntries(outside).empty());
+        }
+    }
+}
+
+void TestGuestCachePolicyGuards() {
+    using namespace LC32GuestBootstrap;
+    CHECK(IsGuestCacheHomeOwnerEligible(501, 501));
+    CHECK(!IsGuestCacheHomeOwnerEligible(501, 502));
+    CHECK(!IsGuestCacheHomeOwnerEligible(501, 0));
+    CHECK(!IsGuestCacheHomeOwnerEligible(0, 0));
+
+    BundleLayoutFixture fixture;
+    if(fixture.root.empty()) return;
+    const std::string homeLink = fixture.root + "/HomeLink";
+    fixture.MakeLink(fixture.home, homeLink);
+    const std::string homeFile = fixture.root + "/HomeFile";
+    fixture.MakeFile(homeFile);
+    const EntrySnapshot homeFileBefore = SnapshotEntry(homeFile);
+
+    const std::pair<const char *, int> guardCases[] = {
+        {"", EINVAL},
+        {"/", EPERM},
+        {"relative", EINVAL},
+        {"relative/Home", EINVAL},
+        {"/private/var/mobile", EPERM},
+        {"/var/mobile", EPERM},
+    };
+    for(const auto &guard : guardCases) {
+        for(bool createIfMissing : {false, true}) {
+            const GuestCacheReport report = EnsureGuestCacheDirectory(
+                guard.first, createIfMissing);
+            CHECK(report.outcome == GuestCacheOutcome::Skipped);
+            CheckReportStage(report, "policy");
+            CHECK(report.error == guard.second);
+            CHECK(!report.createdLibrary);
+            CHECK(!report.createdCaches);
+        }
+    }
+    for(const std::string &invalid : {
+            fixture.home + "/",
+            fixture.home + "//",
+            fixture.home + "/.",
+            fixture.home + "/..",
+            fixture.home + "/../Home",
+            fixture.root + "/./Home"}) {
+        for(bool createIfMissing : {false, true}) {
+            const GuestCacheReport report =
+                EnsureGuestCacheDirectory(invalid, createIfMissing);
+            CHECK(report.outcome == GuestCacheOutcome::Skipped);
+            CheckReportStage(report, "policy");
+            CHECK(report.error == EINVAL);
+        }
+    }
+
+    const std::string missingHome = fixture.root + "/MissingHome";
+    for(bool createIfMissing : {false, true}) {
+        const GuestCacheReport report =
+            EnsureGuestCacheDirectory(missingHome, createIfMissing);
+        CHECK(report.outcome == GuestCacheOutcome::Failed);
+        CheckReportStage(report, "home");
+        CHECK(report.error == ENOENT);
+        CHECK(!report.createdLibrary);
+        CHECK(!report.createdCaches);
+        CHECK(!EntryExists(missingHome));
+    }
+    for(bool createIfMissing : {false, true}) {
+        const GuestCacheReport report =
+            EnsureGuestCacheDirectory(homeLink, createIfMissing);
+        CHECK(report.outcome == GuestCacheOutcome::Failed);
+        CheckReportStage(report, "home");
+        CHECK(report.error == ELOOP || report.error == ENOTDIR);
+        CHECK(!report.createdLibrary);
+        CHECK(!report.createdCaches);
+    }
+    CHECK(ReadLink(homeLink) == fixture.home);
+    CHECK(DirectoryEntries(fixture.home).empty());
+
+    for(bool createIfMissing : {false, true}) {
+        const GuestCacheReport report =
+            EnsureGuestCacheDirectory(homeFile, createIfMissing);
+        CHECK(report.outcome == GuestCacheOutcome::Failed);
+        CheckReportStage(report, "home");
+        CHECK(report.error == ENOTDIR);
+        CHECK(!report.createdLibrary);
+        CHECK(!report.createdCaches);
+    }
+    CHECK(SameEntryMetadata(homeFileBefore, SnapshotEntry(homeFile)));
+    CHECK(DirectoryEntries(fixture.home).empty());
+    CHECK(DirectoryEntries(fixture.root) ==
+          (std::vector<std::string>{
+              "Game.app", "Home", "HomeFile", "HomeLink"}));
+}
+
+void TestGuestCacheRestrictiveUmask() {
+    using namespace LC32GuestBootstrap;
+    {
+        BundleLayoutFixture fixture;
+        if(fixture.root.empty()) return;
+        const std::string library = fixture.home + "/Library";
+        const std::string caches = library + "/Caches";
+        fixture.Track(library, true);
+        fixture.Track(caches, true);
+        const EntrySnapshot homeBefore = SnapshotEntry(fixture.home);
+
+        GuestCacheReport report;
+        {
+            UmaskGuard mask(0777);
+            report = EnsureGuestCacheDirectory(fixture.home, true);
+        }
+        CHECK(report.outcome == GuestCacheOutcome::Created);
+        CheckReportStage(report, "caches");
+        CHECK(report.error == 0);
+        CHECK(report.createdLibrary);
+        CHECK(report.createdCaches);
+        CHECK(report.libraryMode == 0700u);
+        CHECK(report.cachesMode == 0700u);
+        CheckCreatedDirectory(library);
+        CheckCreatedDirectory(caches);
+        CHECK((SnapshotEntry(fixture.home).mode & 0777) ==
+              (homeBefore.mode & 0777));
+        CHECK(DirectoryEntries(library) ==
+              std::vector<std::string>{"Caches"});
+    }
+    {
+        BundleLayoutFixture fixture;
+        if(fixture.root.empty()) return;
+        const std::string library = fixture.home + "/Library";
+        const std::string caches = library + "/Caches";
+        fixture.MakeDirectory(library);
+        CHECK(chmod(library.c_str(), 0750) == 0);
+        fixture.Track(caches, true);
+        const EntrySnapshot libraryBefore = SnapshotEntry(library);
+
+        GuestCacheReport report;
+        {
+            UmaskGuard mask(0777);
+            report = EnsureGuestCacheDirectory(fixture.home, true);
+        }
+        CHECK(report.outcome == GuestCacheOutcome::Created);
+        CheckReportStage(report, "caches");
+        CHECK(report.error == 0);
+        CHECK(report.libraryExisted);
+        CHECK(!report.cachesExisted);
+        CHECK(!report.createdLibrary);
+        CHECK(report.createdCaches);
+        CHECK(report.libraryMode == 0750u);
+        CHECK(report.cachesMode == 0700u);
+        CheckCreatedDirectory(caches);
+        CHECK(SameEntryMetadata(libraryBefore, SnapshotEntry(library)));
+        CHECK(DirectoryEntries(library) ==
+              std::vector<std::string>{"Caches"});
+    }
+}
+
+void TestGuestCacheReadOnlyDirectories() {
+    using namespace LC32GuestBootstrap;
+    if(geteuid() == 0) return;
+    {
+        BundleLayoutFixture fixture;
+        if(fixture.root.empty()) return;
+        const std::string library = fixture.home + "/Library";
+        const std::string caches = library + "/Caches";
+        fixture.MakeDirectory(library);
+        CHECK(chmod(library.c_str(), 0500) == 0);
+        const EntrySnapshot libraryBefore = SnapshotEntry(library);
+        const EntrySnapshot homeBefore = SnapshotEntry(fixture.home);
+
+        const GuestCacheReport report =
+            EnsureGuestCacheDirectory(fixture.home, true);
+        CHECK(report.outcome == GuestCacheOutcome::Failed);
+        CheckReportStage(report, "caches");
+        CHECK(report.error == EACCES);
+        CHECK(report.libraryExisted);
+        CHECK(!report.cachesExisted);
+        CHECK(!report.createdLibrary);
+        CHECK(!report.createdCaches);
+        CHECK(SameEntryMetadata(libraryBefore, SnapshotEntry(library)));
+        CHECK(SameEntryMetadata(homeBefore, SnapshotEntry(fixture.home)));
+        CHECK(!EntryExists(caches));
+        CHECK(DirectoryEntries(library).empty());
+    }
+    {
+        BundleLayoutFixture fixture;
+        if(fixture.root.empty()) return;
+        const std::string library = fixture.home + "/Library";
+        CHECK(chmod(fixture.home.c_str(), 0500) == 0);
+        const EntrySnapshot homeBefore = SnapshotEntry(fixture.home);
+
+        const GuestCacheReport report =
+            EnsureGuestCacheDirectory(fixture.home, true);
+        CHECK(report.outcome == GuestCacheOutcome::Failed);
+        CheckReportStage(report, "library");
+        CHECK(report.error == EACCES);
+        CHECK(!report.libraryExisted);
+        CHECK(!report.cachesExisted);
+        CHECK(!report.createdLibrary);
+        CHECK(!report.createdCaches);
+        CHECK(SameEntryMetadata(homeBefore, SnapshotEntry(fixture.home)));
+        CHECK(!EntryExists(library));
+        CHECK(DirectoryEntries(fixture.home).empty());
+    }
+}
+
 } // anonymous namespace
 
 int main() {
@@ -859,6 +1399,15 @@ int main() {
     TestLargeArgumentVector();
     TestLongAndEmptyStrings();
     TestStackExhaustion();
+    TestGuestCacheInspectMissingLibrary();
+    TestGuestCacheInspectMissingCaches();
+    TestGuestCacheRepairCachesIdempotent();
+    TestGuestCacheRepairCreatesLibraryAndCaches();
+    TestGuestCachePreservesExistingCaches();
+    TestGuestCacheEntryTypeRefusals();
+    TestGuestCachePolicyGuards();
+    TestGuestCacheRestrictiveUmask();
+    TestGuestCacheReadOnlyDirectories();
 
     if(failures != 0) {
         std::cerr << failures << " guest bootstrap check(s) failed\n";

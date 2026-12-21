@@ -1037,9 +1037,22 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 }
                 break;
             case SYS___semwait_signal:
-            case SYS___semwait_signal_nocancel:
-                if (cpu->Regs()[1] == 0 && cpu->Regs()[2] == 0 &&
-                        GuestThreadYieldBeforeBlocking()) {
+            case SYS___semwait_signal_nocancel: {
+#if LC32_SEMWAIT_DIAGNOSTICS
+                const int diagnosticNR = NR;
+                const u32 diagnosticCondition = cpu->Regs()[0];
+                const u32 diagnosticMutex = cpu->Regs()[1];
+                const u32 diagnosticTimeout = cpu->Regs()[2];
+                const u32 diagnosticRelative = cpu->Regs()[3];
+                const u64 diagnosticSeconds =
+                    static_cast<u64>(cpu->Regs()[4]) |
+                    (static_cast<u64>(cpu->Regs()[5]) << 32);
+                const u32 diagnosticNanoseconds = cpu->Regs()[6];
+#endif
+                const bool yieldBeforeBlocking =
+                    cpu->Regs()[1] == 0 && cpu->Regs()[2] == 0 &&
+                    GuestThreadYieldBeforeBlocking();
+                if (yieldBeforeBlocking) {
                     /*
                      * pthread_join uses an untimed wait without a paired
                      * signal semaphore. Do not block the sole cooperative
@@ -1061,7 +1074,30 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                         },
                         return_with_carry_direct(EINTR, true));
                 }
+#if LC32_SEMWAIT_DIAGNOSTICS
+                const int diagnosticResult =
+                    static_cast<int>(cpu->Regs()[0]);
+                const bool diagnosticFailed =
+                    threadHandle.cpsr->hasCarry();
+                const int diagnosticSavedErrno = errno;
+                LC32_SEMWAIT_DIAG_PRINTF(
+                    "semwait_signal pid=%d nr=%d cond_sem=%d mutex_sem=%d "
+                    "timeout=%d relative=%d tv_sec=%llu tv_nsec=%u "
+                    "cooperative_yield=%d result=%d failed=%d errno=%d\n",
+                    static_cast<int>(getpid()), diagnosticNR,
+                    static_cast<int>(diagnosticCondition),
+                    static_cast<int>(diagnosticMutex),
+                    static_cast<int>(diagnosticTimeout),
+                    static_cast<int>(diagnosticRelative),
+                    static_cast<unsigned long long>(diagnosticSeconds),
+                    diagnosticNanoseconds,
+                    yieldBeforeBlocking ? 1 : 0, diagnosticResult,
+                    diagnosticFailed ? 1 : 0,
+                    diagnosticFailed ? diagnosticResult : 0);
+                errno = diagnosticSavedErrno;
+#endif
                 break;
+            }
             case SYS_fsync:
             case SYS_fsync_nocancel:
             case SYS_fdatasync:
@@ -1330,11 +1366,23 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                  * offset; a seventh word comes from the veneer stack at
                  * sp+28.  Repack that state to the direct layout consumed by
                  * the handlers below. */
-                const u32 target = static_cast<uint16_t>(cpu->Regs()[0]);
+                const u32 rawTarget = cpu->Regs()[0];
+                const u32 target = static_cast<uint16_t>(rawTarget);
                 if (target == SYS_syscall ||
                         target > SYS_abort_with_payload) {
                     cpu->Regs()[0] =
                         return_with_carry_direct(ENOSYS, true);
+#if LC32_CACHE_DIAGNOSTICS
+                    LC32_CACHE_DIAG_PRINTF(
+                        "syscall_indirect pid=%d raw_target=%#x target=%u "
+                        "r1=%#x r2=%#x r3=%#x r4=%#x r5=%#x r6=%#x "
+                        "result=%d failed=1 errno=%d\n",
+                        static_cast<int>(getpid()), rawTarget,
+                        static_cast<unsigned>(target),
+                        cpu->Regs()[1], cpu->Regs()[2], cpu->Regs()[3],
+                        cpu->Regs()[4], cpu->Regs()[5], cpu->Regs()[6],
+                        ENOSYS, ENOSYS);
+#endif
                     break;
                 }
 
