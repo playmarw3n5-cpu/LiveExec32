@@ -1,0 +1,46 @@
+name: Host tests
+
+on:
+  push:
+    branches: [phase1/cache-semaphore-diagnostics, dev, main]
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    name: macOS host checks
+    runs-on: macos-26
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Show toolchain versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun --sdk macosx --show-sdk-path
+          xcrun --sdk macosx clang --version
+
+      - name: Install GNU Make
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install make
+          gmake --version
+
+      - name: Run macOS host tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          gmake -C test check-guest-bootstrap check-cache-diagnostics-logging
