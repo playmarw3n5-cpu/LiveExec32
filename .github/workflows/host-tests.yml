@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main, dev]
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Full commit SHA to build the diagnostic host framework from
+        required: false
+        default: 0be75a573214ad97aec2ca50f692138d45a558d7
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -51,13 +57,33 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    env:
+      LC32_SOURCE_REF: ${{ inputs.source_ref || '0be75a573214ad97aec2ca50f692138d45a558d7' }}
 
     steps:
+      - name: Validate source_ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$LC32_SOURCE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "source_ref must be a full 40-character lowercase commit SHA" >&2
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.source_ref || '0be75a573214ad97aec2ca50f692138d45a558d7' }}
           submodules: recursive
           persist-credentials: false
+
+      - name: Verify checked-out source_ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          printf 'Expected source_ref: %s\nChecked-out HEAD: %s\n' "$LC32_SOURCE_REF" "$actual"
+          test "$actual" = "$LC32_SOURCE_REF"
 
       - name: Show toolchain versions
         shell: bash
@@ -116,3 +142,28 @@ jobs:
             LC32_CACHE_DIAGNOSTICS=1 \
             LC32_PREPARE_GUEST_CACHES=0 \
             LC32_SEMWAIT_DIAGNOSTICS=0
+
+      - name: Stage diagnostic framework artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          framework="HostFrameworks/LC32/.theos/obj/LiveExec32Shared.framework"
+          test -d "$framework"
+          test -f "$framework/Info.plist"
+          test -f "$framework/LiveExec32Shared"
+          stage="$RUNNER_TEMP/lc32-diagnostic-artifact"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp -a "$framework" "$stage/LiveExec32Shared.framework"
+          cd "$stage"
+          find LiveExec32Shared.framework -type f -print0 \
+            | sort -z \
+            | xargs -0 shasum -a 256 > SHA256SUMS
+
+      - name: Upload diagnostic framework
+        uses: actions/upload-artifact@v7
+        with:
+          name: liveexec32-diagnostic-framework-${{ inputs.source_ref || '0be75a573214ad97aec2ca50f692138d45a558d7' }}
+          path: ${{ runner.temp }}/lc32-diagnostic-artifact/
+          if-no-files-found: error
+          retention-days: 7
